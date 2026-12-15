@@ -956,6 +956,17 @@ class GoldLayerManager:
                 logger.info(f"Executing Spark SQL query for '{clean_base_name}'...")
                 df_mart = spark.sql(sql_text)
 
+                # Resolve Merge Strategy from config/CLI ('upsert' vs 'overwrite')
+                tbl_cfg = GoldConfigLoader.get_table_config(source_system, clean_base_name, gold_cfg) if (GoldConfigLoader and gold_cfg) else {}
+                src_cfg = GoldConfigLoader.get_source_config(source_system, gold_cfg) if (GoldConfigLoader and gold_cfg) else {}
+                merge_strategy = str(
+                    tbl_cfg.get("merge_strategy")
+                    or src_cfg.get("merge_strategy")
+                    or (params or {}).get("MERGE_STRATEGY")
+                    or ((params or {}).get("ARG_DICT") or {}).get("MERGE_STRATEGY")
+                    or "upsert"
+                ).strip().lower()
+
                 # Incremental Delta Check
                 is_incremental = True
                 if GoldConfigLoader:
@@ -965,6 +976,9 @@ class GoldLayerManager:
                 if 'INCREMENTAL' in params:
                     is_incremental = str(params['INCREMENTAL']).strip().lower() in ('true', '1', 'yes')
                 if 'FULL_REFRESH' in params and str(params['FULL_REFRESH']).strip().lower() in ('true', '1', 'yes'):
+                    is_incremental = False
+                if merge_strategy == 'overwrite' and is_incremental:
+                    logger.info(f"[MERGE STRATEGY] 'overwrite' active for '{clean_base_name}'; disabling incremental delta filter so full dataset replaces target.")
                     is_incremental = False
 
                 external_cols = GoldConfigLoader.get_external_columns(source_system, clean_base_name, gold_cfg) if GoldConfigLoader else []
@@ -1041,7 +1055,7 @@ class GoldLayerManager:
                 except Exception as temp_err:
                     logger.debug(f"[SPARK VIEW] Note on temporary view registration: {temp_err}")
 
-                # 6. Physical Materialization & UPSERT into Athena / Iceberg Table
+                # 6. Physical Materialization & UPSERT / OVERWRITE into Athena / Iceberg Table
                 mart_s3_dest = f"{data_s3_path.rstrip('/')}/{clean_base_name}"
                 rows_written = cls._materialize_athena_table(
                     spark=spark,
@@ -1053,7 +1067,8 @@ class GoldLayerManager:
                     clean_base_name=clean_base_name,
                     params=params,
                     glue_client=glue_client,
-                    s3_client=s3_client
+                    s3_client=s3_client,
+                    merge_strategy=merge_strategy
                 )
 
                 # Refresh in-session Spark temp views directly from authoritative physical Iceberg table
@@ -1640,11 +1655,13 @@ class GoldLayerManager:
         clean_base_name: str,
         params: Dict[str, Any],
         glue_client=None,
-        s3_client=None
+        s3_client=None,
+        merge_strategy: str = "upsert"
     ) -> int:
         """
-        Step 1: Materializes/Upserts the physical Iceberg table in AWS Athena / Glue Data Catalog.
-        Ensures idempotent loads via Spark SQL MERGE INTO when primary key exists.
+        Step 1: Materializes/Upserts (or Overwrites) the physical Iceberg table in AWS Athena / Glue Data Catalog.
+        Ensures idempotent loads via Spark SQL MERGE INTO when merge_strategy='upsert',
+        or replaces the table cleanly via INSERT OVERWRITE when merge_strategy='overwrite'.
         Recovers automatically from ghost/broken tables where S3 metadata is missing.
         """
         full_table = f"`{glue_database}`.`{target_table_name}`"
@@ -1751,7 +1768,29 @@ class GoldLayerManager:
         temp_view = f"incoming_gold_{clean_base_name}"
         df_mart.createOrReplaceTempView(temp_view)
 
-        if table_exists and primary_keys:
+        strategy_norm = (merge_strategy or "upsert").strip().lower()
+
+        if table_exists and strategy_norm == "overwrite":
+            overwrite_sql = f"INSERT OVERWRITE {full_table} SELECT * FROM {temp_view}"
+            logger.info(f"[ATHENA/ICEBERG OVERWRITE] Executing full overwrite on {full_table}:\n{overwrite_sql}")
+            try:
+                spark.sql(overwrite_sql)
+            except Exception as overwrite_err:
+                logger.warning(
+                    f"[ATHENA/ICEBERG OVERWRITE RECOVERY] INSERT OVERWRITE failed ({overwrite_err}). "
+                    f"Recreating Iceberg table '{full_table}' cleanly at '{s3_location}'..."
+                )
+                cls._create_iceberg_table_from_df(
+                    spark=spark,
+                    df=df_mart,
+                    glue_database=glue_database,
+                    target_table_name=target_table_name,
+                    s3_location=s3_location,
+                    clean_base_name=clean_base_name,
+                    glue_client=glue_client,
+                    s3_client=s3_client
+                )
+        elif table_exists and primary_keys:
             if row_count == 0:
                 logger.info(f"[ATHENA/ICEBERG] 0 delta records to merge for '{clean_base_name}'. Iceberg table {full_table} is already up to date.")
             else:
